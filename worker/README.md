@@ -36,7 +36,7 @@ pnpm worker:deploy
    Для групового чату налаштовуйте секрети вручну; додайте бота до групи й дайте
    право надсилати повідомлення.
 2. У Cloudflare відкрийте `Workers & Pages → yana-vergun-booking → Settings →
-   Variables and Secrets`. Додайте **два Secret**, не звичайні змінні:
+   Variables and Secrets`. Telegram використовує **два Secret**, не звичайні змінні:
    `TELEGRAM_BOT_TOKEN` і `TELEGRAM_CHAT_ID`. Значення вводяться тільки там.
    Chat ID має відповідати потрібному чату, а не username власниці.
 3. Альтернатива: інтерактивні команди, значення вводяться в запит CLI,
@@ -94,6 +94,14 @@ BotFather для цього самого бота. Оновлення лише �
   квота. За розподіленого спаму можна додати Turnstile або строгий ліміт через
   Durable Object. CORS і перевірка Origin самі по собі від ботів не захищають:
   небраузерний клієнт може підставити дозволений Origin.
+- Безкоштовний Cloudflare Turnstile обов'язковий і перевіряється двічі: браузер
+  отримує одноразовий токен Managed-віджета, а Worker надсилає його до
+  `siteverify` та перевіряє `success`, hostname і action `booking` до виклику
+  Telegram. Публічний site key зберігається в `assets/booking-config.js`, а
+  `TURNSTILE_SECRET_KEY` — лише як зашифрований Production secret Worker.
+  Відсутній/прострочений токен, неправильний hostname/action або збій перевірки
+  ніколи не показують успіх і не очищають введені дані. Після вибору власного
+  домену додайте його і до hostnames віджета, і до дозволених origins Worker.
 - CORS дозволяє лише `https://teamrisefb-boop.github.io`, `POST`, `OPTIONS`
   і `Content-Type`. Локальний origin у робочому Worker не дозволений.
 - Заголовок і назви полів виділяються `bold` entities. Телефон нормалізований,

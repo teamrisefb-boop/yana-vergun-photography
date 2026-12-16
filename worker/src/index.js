@@ -4,6 +4,9 @@ import { telegramMessage, telegramDestination } from './telegram-message.js';
 export const ALLOWED_ORIGIN = 'https://teamrisefb-boop.github.io';
 export const MAX_BODY_BYTES = 8192;
 const TELEGRAM_TIMEOUT_MS = 8000;
+const TURNSTILE_TIMEOUT_MS = 5000;
+const TURNSTILE_VERIFY_URL = 'https://challenges.cloudflare.com/turnstile/v0/siteverify';
+const TURNSTILE_HOSTNAME = new URL(ALLOWED_ORIGIN).hostname;
 
 class RequestError extends Error {
   constructor(status, code) { super(code); this.status = status; this.code = code; }
@@ -49,13 +52,48 @@ async function readBody(request) {
   }
 }
 
+async function verifyTurnstile(token, ip, secret, turnstileFetch, timeoutMs) {
+  if (typeof token !== 'string' || !token || token.length > 2048) return false;
+  const controller = new AbortController();
+  let timer;
+  const deadline = new Promise((_, reject) => {
+    timer = setTimeout(() => {
+      controller.abort();
+      reject(new RequestError(503, 'unavailable'));
+    }, timeoutMs);
+  });
+  try {
+    const verification = (async () => {
+      const response = await turnstileFetch(TURNSTILE_VERIFY_URL, {
+        method: 'POST', signal: controller.signal,
+        headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
+        body: new URLSearchParams({ secret, response: token, remoteip: ip }),
+      });
+      if (!response.ok) throw new RequestError(503, 'unavailable');
+      const result = await response.json();
+      return result?.success === true && result.hostname === TURNSTILE_HOSTNAME && result.action === 'booking';
+    })();
+    return await Promise.race([verification, deadline]);
+  } catch (error) {
+    if (error instanceof RequestError) throw error;
+    throw new RequestError(503, 'unavailable');
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
 // Dependencies are injectable for offline tests; production always uses fetch and the real clock.
-export function createHandler({ telegramFetch = fetch, now = () => new Date(), timeoutMs = TELEGRAM_TIMEOUT_MS } = {}) {
+export function createHandler({
+  telegramFetch = fetch, turnstileFetch = fetch, now = () => new Date(),
+  timeoutMs = TELEGRAM_TIMEOUT_MS, turnstileTimeoutMs = TURNSTILE_TIMEOUT_MS,
+} = {}) {
   return async function handle(request, env) {
     const origin = request.headers.get('Origin');
     const headers = {
       'Content-Type': 'application/json; charset=utf-8', 'Cache-Control': 'no-store',
-      'X-Content-Type-Options': 'nosniff', 'Vary': 'Origin',
+      'X-Content-Type-Options': 'nosniff', 'X-Frame-Options': 'DENY',
+      'Referrer-Policy': 'no-referrer', 'Permissions-Policy': 'camera=(), microphone=(), geolocation=()',
+      'Content-Security-Policy': "default-src 'none'; frame-ancestors 'none'; base-uri 'none'", 'Vary': 'Origin',
     };
     if (origin === ALLOWED_ORIGIN) headers['Access-Control-Allow-Origin'] = ALLOWED_ORIGIN;
     const reply = (status, body, extra = {}) => new Response(JSON.stringify(body), {
@@ -82,7 +120,7 @@ export function createHandler({ telegramFetch = fetch, now = () => new Date(), t
     try {
       const destination = telegramDestination(env);
       if (!env.TELEGRAM_BOT_TOKEN || !destination ||
-          !env.BOOKING_IP_LIMIT || !env.BOOKING_SITE_LIMIT) {
+          !env.TURNSTILE_SECRET_KEY || !env.BOOKING_IP_LIMIT || !env.BOOKING_SITE_LIMIT) {
         return reply(503, { ok: false, code: 'unavailable' });
       }
       // Cloudflare supplies this header. Never trust X-Forwarded-For from the caller.
@@ -94,8 +132,12 @@ export function createHandler({ telegramFetch = fetch, now = () => new Date(), t
           !(await env.BOOKING_SITE_LIMIT.limit({ key: 'booking' })).success) {
         return reply(429, { ok: false, code: 'rate_limited' }, { 'Retry-After': '60' });
       }
-      const result = validateBooking(await readBody(request));
+      const body = await readBody(request);
+      const result = validateBooking(body);
       if (!result.valid) return reply(400, { ok: false, code: 'invalid', fields: result.errors });
+      if (!(await verifyTurnstile(body?.turnstileToken, ip, env.TURNSTILE_SECRET_KEY, turnstileFetch, turnstileTimeoutMs))) {
+        return reply(403, { ok: false, code: 'turnstile' });
+      }
 
       const controller = new AbortController();
       let timer;

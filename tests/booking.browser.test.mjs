@@ -6,15 +6,15 @@ import { createHandler, ALLOWED_ORIGIN } from '../worker/src/index.js';
 
 const root = new URL('../', import.meta.url);
 const site = `${ALLOWED_ORIGIN}/yana-vergun-photography/`;
-// This test-only hostname never appears in the published configuration.
-const api = 'https://booking.test/booking';
+const api = 'https://yana-vergun-booking.yana-vergun-photography.workers.dev/booking';
 const limiter = () => ({ limit: async () => ({ success: true }) });
-const bindings = () => ({ TELEGRAM_BOT_TOKEN: 'test-only', TELEGRAM_CHAT_ID: '-1001234567890', BOOKING_IP_LIMIT: limiter(), BOOKING_SITE_LIMIT: limiter() });
+const bindings = () => ({ TELEGRAM_BOT_TOKEN: 'test-only', TELEGRAM_CHAT_ID: '-1001234567890', TURNSTILE_SECRET_KEY: 'test-turnstile-secret', BOOKING_IP_LIMIT: limiter(), BOOKING_SITE_LIMIT: limiter() });
+const verifiedTurnstile = async () => Response.json({ success: true, hostname: 'teamrisefb-boop.github.io', action: 'booking' });
 
 test('booking in a real browser with offline Telegram responses', async t => {
   const browser = await chromium.launch({ headless: true });
   t.after(() => browser.close());
-  async function open({ telegramFetch = async () => Response.json({ ok: true }), endpoint = api, timeoutMs, env = bindings(), viewport = { width: 1280, height: 900 }, blockValidation = false } = {}) {
+  async function open({ telegramFetch = async () => Response.json({ ok: true }), turnstileFetch = verifiedTurnstile, turnstileMode = 'success', endpoint = api, timeoutMs, env = bindings(), viewport = { width: 1280, height: 900 }, blockValidation = false } = {}) {
     const context = await browser.newContext({ viewport, reducedMotion: 'reduce' });
     t.after(() => context.close());
     const page = await context.newPage();
@@ -22,7 +22,7 @@ test('booking in a real browser with offline Telegram responses', async t => {
     let calls = 0;
     const errors = [];
     page.on('pageerror', error => errors.push(error.message));
-    const handler = createHandler({ telegramFetch, timeoutMs });
+    const handler = createHandler({ telegramFetch, turnstileFetch, timeoutMs });
     await context.route('**/*', async route => {
       const request = route.request();
       if (request.url() === api) {
@@ -33,11 +33,16 @@ test('booking in a real browser with offline Telegram responses', async t => {
         }), env);
         return route.fulfill({ status: response.status, headers: Object.fromEntries(response.headers), body: await response.text() });
       }
+      if (request.url().startsWith('https://challenges.cloudflare.com/turnstile/v0/api.js')) {
+        if (turnstileMode === 'load-error') return route.abort();
+        const callback = turnstileMode === 'error' ? "options['error-callback']()" : "options.callback('browser-test-token')";
+        return route.fulfill({ contentType: 'text/javascript', body: `window.turnstile={options:null,render(element,options){this.options=options;element.dataset.turnstileRendered='true';return 1},execute(){const options=this.options;queueMicrotask(()=>${callback})},reset(){}};` });
+      }
       if (!request.url().startsWith(site)) return route.abort();
       const relative = new URL(request.url()).pathname.slice('/yana-vergun-photography/'.length) || 'index.html';
       if (blockValidation && relative === 'assets/phone-number.js') return route.abort();
       if (relative === 'assets/booking-config.js') {
-        return route.fulfill({ contentType: 'text/javascript', body: `export const BOOKING_ENDPOINT = ${JSON.stringify(endpoint)};` });
+        return route.fulfill({ contentType: 'text/javascript', body: `export const BOOKING_ENDPOINT = ${JSON.stringify(endpoint)}; export const TURNSTILE_SITE_KEY = 'test-site-key';` });
       }
       // Large portfolio photos are unrelated to the form tests; load the contact photo for visual QA.
       if (/\.(jpg|png|avif|webp)$/i.test(relative) && !relative.includes('photo-7-') && relative !== 'assets/logo.png') return route.abort();
@@ -159,6 +164,29 @@ test('booking in a real browser with offline Telegram responses', async t => {
     assert.equal(calls(), 0);
     assert.equal(await page.locator('[name="name"]').inputValue(), 'Тестова заявка');
     assert.equal(await page.locator('#formTelegram').isVisible(), true);
+  });
+
+  await t.test('Turnstile client and server failures preserve data and never claim success', async () => {
+    const client = await open({ turnstileMode: 'error' });
+    await fill(client.page);
+    await submit(client.page);
+    await client.page.waitForFunction(() => document.querySelector('#formStatus').textContent.includes('безпечне надсилання'));
+    assert.equal(client.calls(), 0);
+    assert.equal(await client.page.locator('[name="name"]').inputValue(), 'Тестова заявка');
+    await client.page.locator('[data-lang="en"]').click();
+    assert.match(await status(client.page), /secure submission/);
+    assert.notEqual(await client.page.locator('#formStatus').getAttribute('data-state'), 'success');
+
+    const server = await open({
+      turnstileFetch: async () => Response.json({ success: false }),
+      telegramFetch: () => { assert.fail('Turnstile rejection must not reach Telegram'); },
+    });
+    await fill(server.page);
+    await submit(server.page);
+    await server.page.waitForFunction(() => document.querySelector('#formStatus').textContent.includes('безпечне надсилання'));
+    assert.equal(server.calls(), 1);
+    assert.equal(await server.page.locator('[name="phone"]').inputValue(), '+380 93 135-36-43');
+    assert.notEqual(await server.page.locator('#formStatus').getAttribute('data-state'), 'success');
   });
 
   await t.test('mobile form stays within viewport, honeypot blocks sends, booking CTAs reach form', async () => {

@@ -5,7 +5,7 @@ import { ALLOWED_ORIGIN, MAX_BODY_BYTES, createHandler } from '../worker/src/ind
 import { telegramMessage } from '../worker/src/telegram-message.js';
 import { validateBooking } from '../assets/booking-validation.js';
 
-const booking = { name: 'Тестова заявка', phone: '+380 93 135-36-43', instagram: '', comment: '', website: '' };
+const booking = { name: 'Тестова заявка', phone: '+380 93 135-36-43', instagram: '', comment: '', website: '', turnstileToken: 'test-token' };
 function limiter(max = Infinity) {
   const counts = new Map();
   return { async limit({ key }) {
@@ -15,7 +15,7 @@ function limiter(max = Infinity) {
   } };
 }
 function env() {
-  return { TELEGRAM_BOT_TOKEN: 'test-only', TELEGRAM_CHAT_ID: '-1001234567890', BOOKING_IP_LIMIT: limiter(3), BOOKING_SITE_LIMIT: limiter(30) };
+  return { TELEGRAM_BOT_TOKEN: 'test-only', TELEGRAM_CHAT_ID: '-1001234567890', TURNSTILE_SECRET_KEY: 'turnstile-secret', BOOKING_IP_LIMIT: limiter(3), BOOKING_SITE_LIMIT: limiter(30) };
 }
 function request(data = booking, options = {}) {
   const { raw, headers, ...rest } = options;
@@ -25,11 +25,13 @@ function request(data = booking, options = {}) {
   });
 }
 const confirmed = () => Promise.resolve(Response.json({ ok: true, result: { message_id: 1 } }));
+const verifiedTurnstile = () => Promise.resolve(Response.json({ success: true, hostname: 'teamrisefb-boop.github.io', action: 'booking' }));
+const offlineHandler = (options = {}) => createHandler({ turnstileFetch: verifiedTurnstile, ...options });
 
 test('success waits for Telegram confirmation; entities, normalized phone and Kyiv time', async () => {
   let sent;
   let confirm;
-  const handler = createHandler({
+  const handler = offlineHandler({
     now: () => new Date('2026-06-24T12:00:00Z'),
     telegramFetch: async (_, options) => {
       sent = JSON.parse(options.body);
@@ -62,7 +64,7 @@ test('both daylight-saving offsets use Europe/Kyiv', () => {
 
 test('missing, invalid, wrongly typed and overlong fields never reach Telegram', async () => {
   let calls = 0;
-  const handler = createHandler({ telegramFetch: () => { calls++; return confirmed(); } });
+  const handler = offlineHandler({ telegramFetch: () => { calls++; return confirmed(); } });
   const invalid = [null, [], {}, { ...booking, name: '' }, { ...booking, name: '123' },
     { ...booking, name: 'a'.repeat(81) }, { ...booking, phone: 'abc' },
     { ...booking, phone: '1'.repeat(16) }, { ...booking, phone: '1'.repeat(6) },
@@ -79,7 +81,7 @@ test('missing, invalid, wrongly typed and overlong fields never reach Telegram',
 });
 
 test('rejects malformed JSON, invalid UTF-8, media type and large declared/streamed bodies', async () => {
-  const handler = createHandler({ telegramFetch: () => { assert.fail('must not send'); } });
+  const handler = offlineHandler({ telegramFetch: () => { assert.fail('must not send'); } });
   assert.equal((await handler(request(null, { raw: '{' }), env())).status, 400);
   assert.equal((await handler(request(null, { raw: new Uint8Array([0xff]) }), env())).status, 400);
   assert.equal((await handler(request(booking, { headers: { 'Content-Type': 'text/plain' } }), env())).status, 415);
@@ -90,7 +92,7 @@ test('rejects malformed JSON, invalid UTF-8, media type and large declared/strea
 });
 
 test('CORS exact origin, preflight and method routing', async () => {
-  const handler = createHandler();
+  const handler = offlineHandler();
   const preflight = new Request('https://booking.test/booking', { method: 'OPTIONS', headers: {
     Origin: ALLOWED_ORIGIN, 'Access-Control-Request-Method': 'POST', 'Access-Control-Request-Headers': 'content-type',
   } });
@@ -107,9 +109,48 @@ test('CORS exact origin, preflight and method routing', async () => {
   assert.equal((await handler(new Request('https://booking.test/other'), env())).status, 404);
 });
 
+test('Turnstile is mandatory and verified server-side before Telegram', async () => {
+  let verification;
+  let deliveries = 0;
+  const turnstileFetch = async (url, options) => {
+    verification = { url, options };
+    return Response.json({ success: true, hostname: 'teamrisefb-boop.github.io', action: 'booking' });
+  };
+  const handler = createHandler({ turnstileFetch, telegramFetch: () => { deliveries++; return confirmed(); } });
+  const accepted = await handler(request(), env());
+  assert.equal(accepted.status, 200);
+  assert.equal(verification.url, 'https://challenges.cloudflare.com/turnstile/v0/siteverify');
+  const body = new URLSearchParams(verification.options.body);
+  assert.equal(body.get('secret'), 'turnstile-secret');
+  assert.equal(body.get('response'), 'test-token');
+  assert.equal(body.get('remoteip'), '192.0.2.1');
+  assert.equal(deliveries, 1);
+
+  for (const result of [
+    { success: false },
+    { success: true, hostname: 'evil.test', action: 'booking' },
+    { success: true, hostname: 'teamrisefb-boop.github.io', action: 'other' },
+  ]) {
+    const rejected = await createHandler({
+      turnstileFetch: async () => Response.json(result),
+      telegramFetch: () => { assert.fail('Turnstile rejection must not reach Telegram'); },
+    })(request(), env());
+    assert.equal(rejected.status, 403);
+    assert.deepEqual(await rejected.json(), { ok: false, code: 'turnstile' });
+  }
+  const missingToken = await offlineHandler({ telegramFetch: () => { assert.fail('missing token'); } })(request({ ...booking, turnstileToken: '' }), env());
+  assert.equal(missingToken.status, 403);
+  const unavailable = await createHandler({
+    turnstileFetch: async () => { throw new Error('private upstream detail'); },
+    telegramFetch: () => { assert.fail('verification outage'); },
+  })(request(), env());
+  assert.equal(unavailable.status, 503);
+  assert.deepEqual(await unavailable.json(), { ok: false, code: 'unavailable' });
+});
+
 test('honeypot and IP/site limits work even with spoofed allowed Origin', async () => {
   let calls = 0;
-  const handler = createHandler({ telegramFetch: () => { calls++; return confirmed(); } });
+  const handler = offlineHandler({ telegramFetch: () => { calls++; return confirmed(); } });
   assert.equal((await handler(request({ ...booking, website: 'spam' }), env())).status, 400);
   assert.equal(calls, 0);
   const bindings = env();
@@ -130,7 +171,7 @@ test('rate keys do not store raw IPs; missing bindings/IP and limiter failures f
   let key;
   const bindings = env();
   bindings.BOOKING_IP_LIMIT = { async limit(data) { key = data.key; return { success: true }; } };
-  const handler = createHandler({ telegramFetch: confirmed });
+  const handler = offlineHandler({ telegramFetch: confirmed });
   await handler(request(), bindings);
   assert.match(key, /^[a-f0-9]{64}$/);
   assert.equal((await handler(request(), {})).status, 503);
@@ -149,7 +190,7 @@ test('Telegram HTTP/ok/malformed JSON/network errors never expose upstream data 
     async () => { throw new Error('private upstream detail'); },
   ];
   for (const telegramFetch of failures) {
-    const response = await createHandler({ telegramFetch })(request(), env());
+    const response = await offlineHandler({ telegramFetch })(request(), env());
     assert.equal(response.status, 502);
     assert.equal(response.headers.get('Cache-Control'), 'no-store');
     assert.deepEqual(await response.json(), { ok: false, code: 'delivery_failed' });
@@ -161,7 +202,7 @@ test('timeout covers both fetch and a stalled Telegram response body', async () 
     () => new Promise(() => {}),
     async () => ({ ok: true, json: () => new Promise(() => {}) }),
   ]) {
-    const response = await createHandler({ telegramFetch, timeoutMs: 15 })(request(), env());
+    const response = await offlineHandler({ telegramFetch, timeoutMs: 15 })(request(), env());
     assert.equal(response.status, 504);
     assert.deepEqual(await response.json(), { ok: false, code: 'timeout' });
   }

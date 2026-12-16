@@ -6,13 +6,14 @@ import { telegramMessage, telegramDestination } from '../worker/src/telegram-mes
 import { createHandler, ALLOWED_ORIGIN } from '../worker/src/index.js';
 import { groupReference, inspectGroup, groupSecrets } from '../scripts/telegram-group.mjs';
 
-const data = { name: 'Олег', phone: '+380931353643', instagram: '@username', comment: 'Хочу гарну фотосесію', website: '' };
+const data = { name: 'Олег', phone: '+380931353643', instagram: '@username', comment: 'Хочу гарну фотосесію', website: '', turnstileToken: 'test-token' };
 const now = new Date('2026-10-31T18:42:00Z');
 const bindings = () => ({
-  TELEGRAM_BOT_TOKEN: 'test-only', TELEGRAM_CHAT_ID: '-1001234567890',
+  TELEGRAM_BOT_TOKEN: 'test-only', TELEGRAM_CHAT_ID: '-1001234567890', TURNSTILE_SECRET_KEY: 'test-turnstile-secret',
   BOOKING_IP_LIMIT: { limit: async () => ({ success: true }) },
   BOOKING_SITE_LIMIT: { limit: async () => ({ success: true }) },
 });
+const verifiedTurnstile = async () => Response.json({ success: true, hostname: 'teamrisefb-boop.github.io', action: 'booking' });
 function request(body) {
   return new Request('https://booking.test/booking', { method: 'POST',
     headers: { Origin: ALLOWED_ORIGIN, 'Content-Type': 'application/json', 'CF-Connecting-IP': '192.0.2.1' },
@@ -89,7 +90,7 @@ test('empty optional fields remove complete blocks without stray blank rows', ()
 test('server normalizes independently and uses only server-configured group and topic', async () => {
   for (const phone of ['0931353643', '380931353643', '+38 (093) 135-36-43']) {
     let sent;
-    const handler = createHandler({ now: () => now, telegramFetch: async (_, options) => {
+    const handler = createHandler({ now: () => now, turnstileFetch: verifiedTurnstile, telegramFetch: async (_, options) => {
       sent = JSON.parse(options.body); return Response.json({ ok: true });
     } });
     const env = { ...bindings(), TELEGRAM_MESSAGE_THREAD_ID: '42' };
@@ -104,7 +105,7 @@ test('server normalizes independently and uses only server-configured group and 
 });
 
 test('invalid phones are field errors and do not call Telegram; invalid destination fails closed', async () => {
-  const handler = createHandler({ telegramFetch: () => assert.fail('must not send') });
+  const handler = createHandler({ turnstileFetch: verifiedTurnstile, telegramFetch: () => assert.fail('must not send') });
   const invalid = await handler(request({ ...data, phone: '+380000000000' }), bindings());
   assert.equal(invalid.status, 400);
   assert.equal((await invalid.json()).fields.phone, 'phone');
