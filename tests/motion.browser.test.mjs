@@ -20,9 +20,13 @@ for(const [engineName,engine] of Object.entries({chromium,chrome,webkit})) {
       await page.goto(base,{waitUntil:'domcontentloaded'});
       await page.waitForFunction(()=>document.documentElement.dataset.intro==='running');
       assert.ok(await page.locator('main').evaluate(e=>e.inert));
-      await page.waitForTimeout(850);
+      await page.waitForFunction(()=>{
+        const clip=getComputedStyle(document.querySelector('.loader__logo-wrap')).clipPath;
+        const right=Number(clip.match(/inset\([^)]*?([\d.]+)%/)?.[1]);
+        return right>5&&right<95;
+      });
       const before=await page.locator('.loader__logo-wrap').evaluate(e=>getComputedStyle(e).clipPath);
-      await page.waitForTimeout(400);
+      await page.waitForTimeout(200);
       const after=await page.locator('.loader__logo-wrap').evaluate(e=>getComputedStyle(e).clipPath);
       assert.notEqual(before,after,'logo is revealed over time');
       await page.waitForFunction(()=>{const t=getComputedStyle(document.getElementById('loader')).transform;return t!=='none'&&new DOMMatrix(t).m42 < -5;});
