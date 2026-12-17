@@ -148,6 +148,27 @@ test('Turnstile is mandatory and verified server-side before Telegram', async ()
   assert.deepEqual(await unavailable.json(), { ok: false, code: 'unavailable' });
 });
 
+test('custom-domain bookings require a Turnstile token issued on the same host', async () => {
+  const origin = 'https://yanavergun.com';
+  const handler = createHandler({
+    turnstileFetch: async () => Response.json({ success: true, hostname: 'yanavergun.com', action: 'booking' }),
+    telegramFetch: confirmed,
+  });
+  const preflight = await handler(new Request('https://booking.test/booking', {
+    method: 'OPTIONS', headers: { Origin: origin, 'Access-Control-Request-Method': 'POST' },
+  }), env());
+  assert.equal(preflight.status, 204);
+  assert.equal(preflight.headers.get('Access-Control-Allow-Origin'), origin);
+  const fromCustomDomain = request(booking, { headers: { Origin: origin } });
+  assert.equal((await handler(fromCustomDomain.clone(), env())).status, 200);
+  const rejectMismatch = offlineHandler({ telegramFetch: () => assert.fail('hostname mismatch must not reach Telegram') });
+  const mismatch = await rejectMismatch(fromCustomDomain, env());
+  assert.equal(mismatch.status, 403);
+  assert.deepEqual(await mismatch.json(), { ok: false, code: 'turnstile' });
+  assert.equal((await handler(request(), env())).status, 403);
+  assert.equal((await handler(request(booking, { headers: { Origin: 'https://www.yanavergun.com' } }), env())).status, 403);
+});
+
 test('honeypot and IP/site limits work even with spoofed allowed Origin', async () => {
   let calls = 0;
   const handler = offlineHandler({ telegramFetch: () => { calls++; return confirmed(); } });

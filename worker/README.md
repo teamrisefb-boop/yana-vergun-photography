@@ -100,10 +100,12 @@ BotFather для цього самого бота. Оновлення лише �
   Telegram. Публічний site key зберігається в `assets/booking-config.js`, а
   `TURNSTILE_SECRET_KEY` — лише як зашифрований Production secret Worker.
   Відсутній/прострочений токен, неправильний hostname/action або збій перевірки
-  ніколи не показують успіх і не очищають введені дані. Після вибору власного
-  домену додайте його і до hostnames віджета, і до дозволених origins Worker.
-- CORS дозволяє лише `https://teamrisefb-boop.github.io`, `POST`, `OPTIONS`
-  і `Content-Type`. Локальний origin у робочому Worker не дозволений.
+  ніколи не показують успіх і не очищають введені дані. Hostname у відповіді
+  Siteverify має збігатися з хостом дозволеного origin запиту. У віджеті мають
+  бути дозволені `yanavergun.com` і `teamrisefb-boop.github.io`.
+- CORS дозволяє `https://yanavergun.com` і `https://teamrisefb-boop.github.io`,
+  методи `POST` і `OPTIONS` та заголовок `Content-Type`. `www.yanavergun.com`
+  призначений для перенаправлення на основний домен.
 - Заголовок і назви полів виділяються `bold` entities. Телефон нормалізований,
   в одному рядку, з entity `phone_number`. Offsets і lengths — UTF-16 code units
   (`String.length` у JavaScript). `parse_mode`, `code`, `pre`, `tel:`-кнопки

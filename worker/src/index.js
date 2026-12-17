@@ -3,10 +3,13 @@ import { telegramMessage, telegramDestination } from './telegram-message.js';
 
 export const ALLOWED_ORIGIN = 'https://teamrisefb-boop.github.io';
 export const MAX_BODY_BYTES = 8192;
+const HOSTNAME_BY_ORIGIN = new Map([
+  [ALLOWED_ORIGIN, 'teamrisefb-boop.github.io'],
+  ['https://yanavergun.com', 'yanavergun.com'],
+]);
 const TELEGRAM_TIMEOUT_MS = 8000;
 const TURNSTILE_TIMEOUT_MS = 5000;
 const TURNSTILE_VERIFY_URL = 'https://challenges.cloudflare.com/turnstile/v0/siteverify';
-const TURNSTILE_HOSTNAME = new URL(ALLOWED_ORIGIN).hostname;
 
 class RequestError extends Error {
   constructor(status, code) { super(code); this.status = status; this.code = code; }
@@ -52,7 +55,7 @@ async function readBody(request) {
   }
 }
 
-async function verifyTurnstile(token, ip, secret, turnstileFetch, timeoutMs) {
+async function verifyTurnstile(token, ip, hostname, secret, turnstileFetch, timeoutMs) {
   if (typeof token !== 'string' || !token || token.length > 2048) return false;
   const controller = new AbortController();
   let timer;
@@ -71,7 +74,7 @@ async function verifyTurnstile(token, ip, secret, turnstileFetch, timeoutMs) {
       });
       if (!response.ok) throw new RequestError(503, 'unavailable');
       const result = await response.json();
-      return result?.success === true && result.hostname === TURNSTILE_HOSTNAME && result.action === 'booking';
+      return result?.success === true && result.hostname === hostname && result.action === 'booking';
     })();
     return await Promise.race([verification, deadline]);
   } catch (error) {
@@ -89,18 +92,19 @@ export function createHandler({
 } = {}) {
   return async function handle(request, env) {
     const origin = request.headers.get('Origin');
+    const turnstileHostname = HOSTNAME_BY_ORIGIN.get(origin);
     const headers = {
       'Content-Type': 'application/json; charset=utf-8', 'Cache-Control': 'no-store',
       'X-Content-Type-Options': 'nosniff', 'X-Frame-Options': 'DENY',
       'Referrer-Policy': 'no-referrer', 'Permissions-Policy': 'camera=(), microphone=(), geolocation=()',
       'Content-Security-Policy': "default-src 'none'; frame-ancestors 'none'; base-uri 'none'", 'Vary': 'Origin',
     };
-    if (origin === ALLOWED_ORIGIN) headers['Access-Control-Allow-Origin'] = ALLOWED_ORIGIN;
+    if (turnstileHostname) headers['Access-Control-Allow-Origin'] = origin;
     const reply = (status, body, extra = {}) => new Response(JSON.stringify(body), {
       status, headers: { ...headers, ...extra },
     });
     if (new URL(request.url).pathname !== '/booking') return reply(404, { ok: false, code: 'not_found' });
-    if (origin !== ALLOWED_ORIGIN) return reply(403, { ok: false, code: 'forbidden' });
+    if (!turnstileHostname) return reply(403, { ok: false, code: 'forbidden' });
     if (request.method === 'OPTIONS') {
       if (request.headers.get('Access-Control-Request-Method') !== 'POST') {
         return reply(405, { ok: false, code: 'method' }, { Allow: 'POST, OPTIONS' });
@@ -135,7 +139,7 @@ export function createHandler({
       const body = await readBody(request);
       const result = validateBooking(body);
       if (!result.valid) return reply(400, { ok: false, code: 'invalid', fields: result.errors });
-      if (!(await verifyTurnstile(body?.turnstileToken, ip, env.TURNSTILE_SECRET_KEY, turnstileFetch, turnstileTimeoutMs))) {
+      if (!(await verifyTurnstile(body?.turnstileToken, ip, turnstileHostname, env.TURNSTILE_SECRET_KEY, turnstileFetch, turnstileTimeoutMs))) {
         return reply(403, { ok: false, code: 'turnstile' });
       }
 
